@@ -12,11 +12,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import certificates  # noqa: E402
 import nusadb  # noqa: E402
 from nusadb.dsn import parse_dsn  # noqa: E402
 from test_driver import _Server  # noqa: E402
-
-DATA = Path(__file__).resolve().parent / "data"
 
 
 class DsnTests(unittest.TestCase):
@@ -69,6 +68,7 @@ class DsnTests(unittest.TestCase):
                 parse_dsn(bad)
 
     def test_tls(self) -> None:
+        data = certificates.directory()
         secure = parse_dsn("nusadbs://h")["ssl"]
         self.assertIsInstance(secure, ssl.SSLContext)
         self.assertEqual(secure.verify_mode, ssl.CERT_REQUIRED)
@@ -78,13 +78,13 @@ class DsnTests(unittest.TestCase):
         self.assertNotIn("ssl", parse_dsn("nusadb://h"))
         insecure = parse_dsn("nusadb://h?tls=insecure")["ssl"]
         self.assertEqual(insecure.verify_mode, ssl.CERT_NONE)
-        with_ca = parse_dsn(f"nusadb://h?tls_ca={DATA / 'client-ca.pem'}")["ssl"]
+        with_ca = parse_dsn(f"nusadb://h?tls_ca={data / 'client-ca.pem'}")["ssl"]
         self.assertEqual(with_ca.verify_mode, ssl.CERT_REQUIRED)
         for bad in [
-            f"nusadb://h?tls=disable&tls_ca={DATA / 'client-ca.pem'}",
-            f"nusadb://h?tls=insecure&tls_ca={DATA / 'client-ca.pem'}",
-            f"nusadb://h?tls_cert={DATA / 'client-cert.pem'}",
-            f"nusadb://h?tls_key={DATA / 'client-key.pem'}",
+            f"nusadb://h?tls=disable&tls_ca={data / 'client-ca.pem'}",
+            f"nusadb://h?tls=insecure&tls_ca={data / 'client-ca.pem'}",
+            f"nusadb://h?tls_cert={data / 'client-cert.pem'}",
+            f"nusadb://h?tls_key={data / 'client-key.pem'}",
             "nusadb://h?tls_ca=/no/such/file.pem",
         ]:
             with self.assertRaises(nusadb.ProgrammingError, msg=bad):
