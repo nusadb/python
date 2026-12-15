@@ -171,7 +171,7 @@ class TrustServerTests(unittest.TestCase):
         self.assertEqual(cur.rowcount, 1)
         cur.execute("SELECT id, name FROM simple")
         self.assertEqual([d[0] for d in cur.description], ["id", "name"])
-        # Protocol 1.1 typed metadata (R42-B.03): description type_code is the column type name.
+        # Protocol 1.1 typed metadata: description type_code is the column type name.
         self.assertEqual([d[1] for d in cur.description], ["INT", "TEXT"])
         rows = cur.fetchall()
         # INT decodes to a Python int (type fidelity), TEXT stays str.
