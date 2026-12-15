@@ -7,7 +7,7 @@ name = "nusadb"
 version = "0.1.2"
 description = "Pure-Python PEP-249 (DB-API 2.0) driver for NusaDB (Nusa Wire Protocol)"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "NusaDB Authors" }]
 keywords = ["nusadb", "database", "sql", "dbapi", "pep249", "django"]
