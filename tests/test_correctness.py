@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import certificates  # noqa: E402
 import nusadb  # noqa: E402
 from test_driver import _Server  # noqa: E402
 
@@ -383,7 +384,7 @@ class TlsTests(unittest.TestCase):
     def test_a_client_certificate_reaches_a_server_that_requires_one(self) -> None:
         import ssl
 
-        data = Path(__file__).resolve().parent / "data"
+        data = certificates.directory()
         server = _Server(
             "--tls-cert", str(data / "localhost-cert.pem"),
             "--tls-key", str(data / "localhost-key.pem"),
