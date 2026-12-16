@@ -5,6 +5,8 @@ import django.db.models.deletion
 import django.utils.timezone
 import uuid
 
+from bookshop.models import check_constraint
+
 
 class Migration(migrations.Migration):
 
@@ -60,7 +62,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             model_name='book',
-            constraint=models.CheckConstraint(check=models.Q(('pages__gte', 0)), name='book_pages_gte_0'),
+            constraint=check_constraint(models.Q(('pages__gte', 0)), name='book_pages_gte_0'),
         ),
         migrations.AlterUniqueTogether(
             name='book',

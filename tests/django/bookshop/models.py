@@ -2,8 +2,15 @@
 
 import uuid
 
+import django
 from django.db import models
 from django.utils import timezone
+
+
+def check_constraint(condition, name):
+    """A CheckConstraint on every Django version: its argument was renamed in 5.1."""
+    argument = "condition" if django.VERSION >= (5, 1) else "check"
+    return models.CheckConstraint(**{argument: condition, "name": name})
 
 
 class Author(models.Model):
@@ -45,7 +52,7 @@ class Book(models.Model):
     class Meta:
         unique_together = [("title", "author")]
         constraints = [
-            models.CheckConstraint(check=models.Q(pages__gte=0), name="book_pages_gte_0"),
+            check_constraint(models.Q(pages__gte=0), name="book_pages_gte_0"),
         ]
         indexes = [models.Index(fields=["published"], name="book_published_idx")]
 
@@ -73,5 +80,5 @@ class Bookshelf(models.Model):
                 condition=models.Q(code__gt=0),
                 name="shelf_place_code_uniq",
             ),
-            models.CheckConstraint(check=models.Q(code__gte=0), name="shelf_code_gte_0"),
+            check_constraint(models.Q(code__gte=0), name="shelf_code_gte_0"),
         ]

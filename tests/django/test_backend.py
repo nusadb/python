@@ -42,6 +42,7 @@ os.environ["DJANGO_SETTINGS_MODULE"] = "nusadb_test_settings"
 django.setup()
 
 from django.core.management import call_command  # noqa: E402
+from django.test.utils import isolate_apps  # noqa: E402
 from django.db import (  # noqa: E402
     DatabaseError,
     IntegrityError,
@@ -911,9 +912,10 @@ class SequenceAndFlushTests(TransactionTestCase):
         call_command("sqlsequencereset", "bookshop", stdout=out, no_color=True)
         with connection.cursor() as cursor:
             for statement in out.getvalue().split(";"):
-                if statement.strip().upper().startswith("SELECT"):
+                if statement.strip().upper().startswith(("SELECT", "ALTER")):
                     cursor.execute(statement)
         self.assertEqual(Author.objects.create(name="next").pk, 41)
+        self.assertEqual(Tag.objects.create(name="first").pk, 1)  # the table was empty
 
 
 class MigrationTests(TransactionTestCase):
@@ -924,6 +926,32 @@ class MigrationTests(TransactionTestCase):
         with connection.cursor() as cursor:
             return set(connection.introspection.table_names(cursor))
 
+    @unittest.skipUnless(django.VERSION >= (6, 1), "on_delete in the database is new in Django 6.1")
+    def test_on_delete_carried_out_by_the_database(self) -> None:
+        from django.db import models
+
+        with isolate_apps("bookshop"):
+
+            class Note(models.Model):
+                author = models.ForeignKey(Author, models.DB_CASCADE)
+
+                class Meta:
+                    app_label = "bookshop"
+
+            added = models.ForeignKey(Author, models.DB_SET_NULL, null=True, related_name="+")
+            added.set_attributes_from_name("second")
+            added.model = Note
+            with connection.schema_editor() as editor:
+                editor.create_model(Note)
+                editor.add_field(Note, added)
+            try:
+                with connection.cursor() as cursor:
+                    relations = connection.introspection.get_relations(cursor, "bookshop_note")
+                self.assertEqual(relations["author_id"][2], models.DB_CASCADE)
+                self.assertEqual(relations["second_id"][2], models.DB_SET_NULL)
+            finally:
+                with connection.schema_editor() as editor:
+                    editor.delete_model(Note)
     def test_migrate_to_zero_and_back(self) -> None:
         self.assertIn("bookshop_bookshelf", self.tables())
         call_command("migrate", "bookshop", "zero", verbosity=0)
@@ -977,7 +1005,7 @@ class MigrationTests(TransactionTestCase):
         self.assertTrue(
             any(c["unique"] and c["columns"] == ["title", "author_id"] for c in constraints.values())
         )
-        self.assertEqual(relations["author_id"], ("id", "bookshop_author"))
+        self.assertEqual(relations["author_id"][:2], ("id", "bookshop_author"))
         self.assertEqual([s["column"] for s in sequences], ["id"])
 
 

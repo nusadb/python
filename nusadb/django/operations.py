@@ -182,6 +182,9 @@ class DatabaseOperations(BaseDatabaseOperations):
             raise ValueError("NusaDB backend does not support timezone-aware times.")
         return value
 
+    def adapt_durationfield_value(self, value: Any) -> Any:
+        return value
+
     def adapt_decimalfield_value(
         self, value: Any, max_digits: Optional[int] = None, decimal_places: Optional[int] = None
     ) -> Any:
@@ -495,10 +498,20 @@ class DatabaseOperations(BaseDatabaseOperations):
                         break
                     table = qn(model._meta.db_table)
                     column = qn(field.column)
-                    # setval runs once per statement, so the table is read in a subquery. On an
-                    # empty table the sequence is set to 0, so the next id is 1.
+                    with self.connection.cursor() as cursor:
+                        cursor.execute("SELECT MAX(%s) FROM %s" % (column, table))
+                        highest = cursor.fetchone()[0]
+                    if highest is None or highest < 1:
+                        # setval cannot make 1 the next id: it takes the last id used, from 1 on.
+                        output.extend(
+                            self.sequence_reset_by_name_sql(
+                                style, [{"table": model._meta.db_table, "column": field.column}]
+                            )
+                        )
+                        break
+                    # setval runs once per statement, so the table is read in a subquery.
                     output.append(
-                        "%s setval('%s', COALESCE((SELECT MAX(%s) FROM %s), 0));"
+                        "%s setval('%s', COALESCE((SELECT MAX(%s) FROM %s), 1));"
                         % (
                             style.SQL_KEYWORD("SELECT"),
                             style.SQL_FIELD(name.replace("'", "''")),
