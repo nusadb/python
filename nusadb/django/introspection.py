@@ -300,13 +300,19 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
             }
         return constraints
 
-    def get_relations(self, cursor: Any, table_name: str) -> Dict[str, Tuple[str, str]]:
-        """``{column: (referred column, referred table)}`` for the foreign keys of the table."""
-        relations = {}
+    def get_relations(self, cursor: Any, table_name: str) -> Dict[str, Tuple[Any, ...]]:
+        """``{column: (referred column, referred table)}`` for the foreign keys of the table, with
+        the database's ``ON DELETE`` action as a third item on Django 6.1 and newer."""
+        actions = getattr(self, "on_delete_types", None)
+        relations: Dict[str, Tuple[Any, ...]] = {}
         for obj in self.get_table_objects(cursor, table_name):
             if obj.kind == "foreign key" and obj.referred_table:
                 for column, referred in zip(obj.columns, obj.referred_columns):
-                    relations[column] = (referred, obj.referred_table)
+                    relation: Tuple[Any, ...] = (referred, obj.referred_table)
+                    if actions is not None:
+                        action = actions.get(obj.on_delete, actions["NO ACTION"])
+                        relation += (action,)
+                    relations[column] = relation
         return relations
 
     def get_incoming_foreign_keys(

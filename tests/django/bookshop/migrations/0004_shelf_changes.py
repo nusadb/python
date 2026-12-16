@@ -3,6 +3,8 @@
 import django.db.models.deletion
 from django.db import migrations, models
 
+from bookshop.models import check_constraint
+
 
 class Migration(migrations.Migration):
     dependencies = [("bookshop", "0003_shelf")]
@@ -47,7 +49,7 @@ class Migration(migrations.Migration):
         ),
         migrations.AddConstraint(
             "shelf",
-            models.CheckConstraint(check=models.Q(code__gte=0), name="shelf_code_gte_0"),
+            check_constraint(models.Q(code__gte=0), name="shelf_code_gte_0"),
         ),
         migrations.RenameField("shelf", "name", "label"),
         migrations.RenameField("shelf", "owner", "keeper"),

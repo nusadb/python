@@ -11,6 +11,7 @@ API and SQLAlchemy dialects for both.
 pip install nusadb                 # the driver (blocking and asyncio)
 pip install "nusadb[sqlalchemy]"   # with SQLAlchemy
 pip install "nusadb[asyncio]"      # with SQLAlchemy's asyncio support
+pip install "nusadb[alembic]"      # with SQLAlchemy and Alembic migrations
 pip install "nusadb[django]"       # with Django
 ```
 
@@ -589,7 +590,8 @@ marked broken and the next call raises `OperationalError`.
 ## SQLAlchemy
 
 Installing the package registers two dialects, `nusadb://` on the blocking driver and
-`nusadb+asyncio://` on the asyncio one (SQLAlchemy 2.0; the asyncio one also needs `greenlet`):
+`nusadb+asyncio://` on the asyncio one (SQLAlchemy 2.0.25 or newer, 2.1 included; the asyncio one
+also needs `greenlet`):
 
 ```python
 from sqlalchemy import create_engine
@@ -601,17 +603,60 @@ engine = create_async_engine("nusadb+asyncio://app@db.example:5678/sales")
 
 An integer primary key becomes an identity column and new ids come back through `RETURNING`, also
 for bulk inserts. The column types map to the server's own (`VARCHAR(n)`, `NUMERIC(p, s)`,
-`TIMESTAMP WITH TIME ZONE`, `BYTEA`, `UUID`, `JSONB`, `INTERVAL`, arrays), and JSON elements can be
+`TIMESTAMP WITH TIME ZONE`, `BYTEA`, `UUID`, `JSONB`, arrays), and JSON elements can be
 queried (`Book.meta["tags"]`, `Book.meta[("a", 0)].as_string()`). Reflection reports columns with
 their types, primary and foreign keys with their actions, unique and check constraints, indexes,
 views, schemas and sequences. `isolation_level`, including `"AUTOCOMMIT"`, works on the engine and
 per connection. A connection whose socket died is recognised as lost and replaced (use
-`pool_pre_ping=True` to check before each checkout). `LIMIT`/`OFFSET` are inlined as constants, which
-the server requires.
+`pool_pre_ping=True` to check before each checkout).
+
+What goes beyond the common SQLAlchemy API:
+
+```python
+from nusadb.sqlalchemy import ARRAY, INTERVAL, insert
+
+stmt = insert(User).values(id=1, name="ann")
+stmt = stmt.on_conflict_do_update(index_elements=["id"], set_={"name": stmt.excluded.name})
+
+select(Post).where(Post.tags.contains(["sql"]))       # tags = Column(ARRAY(Text)); also
+                                                      # contained_by(), overlap(), tags[1], tags[1:2]
+select(Job).with_for_update(skip_locked=True)         # also nowait=, read= and of=
+select(Post).distinct(Post.author_id).order_by(Post.author_id, Post.id.desc())
+```
+
+- `update()` and `delete()` take other tables in `where()` (`UPDATE ... FROM`, `DELETE ... USING`),
+  and `regexp_match` and `regexp_replace` work.
+- `Identity(start=..., increment=...)` and its other options are applied to the column's sequence
+  when the table is created by `create_all()`, `Table.create()` or Alembic, not by a bare
+  `CreateTable` statement.
+- `stream_results`, `yield_per` and `AsyncConnection.stream()` read through a cursor on the server,
+  so a large result is never held whole on the client. A query with `WITH`, `UNION`, `INTERSECT` or
+  `EXCEPT` cannot be declared as a cursor and is read whole.
+- `begin_twophase()` and `create_engine(..., twophase=True)` sessions use `PREPARE TRANSACTION`.
+- `sqlalchemy.Interval` is a `TIMESTAMP` column counted from 1970, as in earlier versions. Use
+  `nusadb.sqlalchemy.INTERVAL` for a column the server can calculate with. `created + timedelta(...)`
+  works with either.
+
+Known limits:
+
+- `LIMIT`, `OFFSET` and `FETCH` take a number, not an expression, and `OFFSET` is not available on a
+  `UNION`.
+- The server binds no parameters in `ON CONFLICT` and `INSERT ... SELECT`, so the dialect writes the
+  values there into the statement.
+- `with_for_update()` works on one table, without a join, and `key_share` is refused.
+- Two tables of the same name in two schemas need an alias to be used in one query.
+- Expression indexes, partial index conditions and comments are not read back by reflection.
+
+### Alembic
+
+With Alembic installed (1.13 or newer) migrations work with nothing to configure but the URL.
+Migrations run in a transaction, so one that fails leaves nothing behind, and `--autogenerate`
+compares types and defaults. The server cannot rename an index, add an identity column to an existing
+table, or convert a column with `USING`.
 
 ## Django
 
-`nusadb.django` is a database backend for Django 4.2 (`pip install "nusadb[django]"`):
+`nusadb.django` is a database backend for Django 4.2 to 6.1 (`pip install "nusadb[django]"`):
 
 ```python
 DATABASES = {

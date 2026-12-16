@@ -75,7 +75,10 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
 
     sql_delete_column = "ALTER TABLE %(table)s DROP COLUMN %(column)s"
     sql_create_column_inline_fk = (
-        "CONSTRAINT %(name)s REFERENCES %(to_table)s(%(to_column)s)%(deferrable)s"
+        "CONSTRAINT %(name)s REFERENCES %(to_table)s(%(to_column)s)"
+        # Django 6.1 has the database carry out on_delete=DB_CASCADE and its like.
+        + ("%(on_delete_db)s" if hasattr(BaseDatabaseSchemaEditor, "_create_on_delete_sql") else "")
+        + "%(deferrable)s"
     )
     sql_delete_index = "DROP INDEX IF EXISTS %(name)s"
     sql_alter_column_type = "ALTER COLUMN %(column)s TYPE %(type)s%(collation)s"

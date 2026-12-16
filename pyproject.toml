@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nusadb"
-version = "0.1.2"
+version = "0.1.3"
 description = "Pure-Python PEP-249 (DB-API 2.0) driver for NusaDB (Nusa Wire Protocol)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,12 +20,14 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-sqlalchemy = ["SQLAlchemy>=2.0"]
-asyncio = ["SQLAlchemy[asyncio]>=2.0"]
+sqlalchemy = ["SQLAlchemy>=2.0.25"]
+asyncio = ["SQLAlchemy[asyncio]>=2.0.25"]
+alembic = ["SQLAlchemy>=2.0.25", "alembic>=1.13"]
 django = ["Django>=4.2"]
 
 [project.entry-points."sqlalchemy.dialects"]
 nusadb = "nusadb.sqlalchemy:NusaDialect"
+"nusadb.nusadb" = "nusadb.sqlalchemy:NusaDialect"
 "nusadb.asyncio" = "nusadb.sqlalchemy:NusaDialect_asyncio"
 
 [project.urls]
