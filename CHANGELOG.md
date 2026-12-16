@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.1.3
+
+### Fixed: SQLAlchemy
+
+- `LIMIT` and `OFFSET` used the values of the first execution for every later query of the same
+  shape, so paging returned the first page again and again. **Upgrade if you use either.**
+- `with_for_update(skip_locked=, nowait=, read=, of=)`, `distinct(columns)` and the options of
+  `Identity(...)` were ignored without a word. They work now; `key_share`, which the server does not
+  have, raises `CompileError`.
+- `await conn.execute(select(...))` and `await conn.scalars(...)` on an `AsyncConnection` failed.
+- `INSERT ... from_select()` with a value in the query failed.
+- Columns of a table in another schema than `public` are written the way the server takes them.
+- A server `INTERVAL` column, a `timedelta` added to a timestamp, and the difference of two
+  timestamps can be used; they raised.
+- `Uuid(native_uuid=False)` makes a `CHAR(32)` column; it made a `UUID` one it could not read.
+- `Computed(...)` without `persisted` makes a stored column, the only kind the server has.
+- Reflection reports generated columns as such, and the element type of arrays.
+
+### Fixed: Django
+
+- `DurationField` and `inspectdb` on Django 6.1. `on_delete=DB_CASCADE` and its like are also
+  carried out for a foreign key added to an existing table.
+- `sqlsequencereset` on an empty table, which the server refused.
+
+### Added
+
+- Alembic migrations, with `--autogenerate`. New extra: `nusadb[alembic]`.
+- `nusadb.sqlalchemy.insert()` with `on_conflict_do_nothing()` and `on_conflict_do_update()`.
+- `nusadb.sqlalchemy.ARRAY` with `contains()`, `contained_by()` and `overlap()`; array elements and
+  slices. `nusadb.sqlalchemy.INTERVAL`.
+- `UPDATE ... FROM`, `DELETE ... USING`, `regexp_match()`, `regexp_replace()`, `fetch()` and
+  executing a `Sequence`.
+- `stream_results`, `yield_per` and `AsyncConnection.stream()` read through a cursor on the server
+  instead of holding the whole result.
+- Two-phase commit: `begin_twophase()`, `recover_twophase()`.
+
+### Changed
+
+- The `sqlalchemy` and `asyncio` extras need SQLAlchemy 2.0.25 or newer: the asyncio dialect never
+  loaded on older ones.
+
 ## 0.1.2
 
 ### Changes in behaviour
