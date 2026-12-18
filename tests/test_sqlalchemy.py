@@ -343,6 +343,9 @@ class SqlAlchemyTests(unittest.TestCase):
         try:
             admin.cursor().execute("CREATE SCHEMA IF NOT EXISTS sa_other")
             admin.cursor().execute("CREATE TABLE IF NOT EXISTS sa_other.t (id INT PRIMARY KEY)")
+            # information_schema lists only what the inspecting role may use.
+            admin.cursor().execute("GRANT USAGE ON SCHEMA sa_other TO PUBLIC")
+            admin.cursor().execute("GRANT SELECT ON sa_other.t TO PUBLIC")
         finally:
             admin.close()
         with self.engine.begin() as conn:

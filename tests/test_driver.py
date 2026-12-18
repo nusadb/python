@@ -21,7 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import nusadb  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+_PARENTS = Path(__file__).resolve().parents
+# The engine checkout is looked for a few levels up; a shallow checkout simply has fewer candidates.
+REPO_ROOT = _PARENTS[min(3, len(_PARENTS) - 1)]
 
 
 def _target_dirs() -> list[Path]:

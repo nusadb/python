@@ -101,8 +101,7 @@ class QueryTests(_AsyncCase):
 
     async def test_a_cancelled_call_breaks_the_connection(self) -> None:
         conn = await self.connect()
-        await conn.execute("CREATE TABLE big AS SELECT i FROM generate_series(1, 200000) AS g(i)")
-        task = asyncio.ensure_future(conn.execute("SELECT count(*) FROM big a, big b WHERE a.i = b.i"))
+        task = asyncio.ensure_future(conn.execute("SELECT count(*) FROM generate_series(1, 1000000000) AS g(i)"))
         await asyncio.sleep(0.05)
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
@@ -117,12 +116,11 @@ class QueryTests(_AsyncCase):
 class InterruptionTests(_AsyncCase):
     async def test_a_timeout_inside_a_block_surfaces_as_a_timeout(self) -> None:
         conn = await self.connect()
-        await conn.execute("CREATE TABLE slow AS SELECT i FROM generate_series(1, 200000) AS g(i)")
 
         async def work() -> None:
             async with conn.transaction():
                 async with conn.transaction():
-                    await conn.execute("SELECT count(*) FROM slow a, slow b WHERE a.i = b.i")
+                    await conn.execute("SELECT count(*) FROM generate_series(1, 1000000000) AS g(i)")
 
         with self.assertRaises(asyncio.TimeoutError):
             await asyncio.wait_for(work(), 0.05)
