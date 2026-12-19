@@ -9,6 +9,7 @@ import ipaddress as _ipaddress
 import itertools
 import json as _json
 import math
+import random
 import re as _re
 import base64
 import select
@@ -21,6 +22,7 @@ import warnings
 from decimal import Decimal, InvalidOperation
 import weakref
 from collections import OrderedDict
+from collections.abc import Iterator as _OneShot
 from typing import (
     Any,
     BinaryIO,
@@ -457,6 +459,26 @@ _BEGIN_FRAMES = b"".join((proto.parse("", "BEGIN"), proto.bind("", "", []), prot
 _COMMIT_FRAMES = b"".join((proto.parse("", "COMMIT"), proto.bind("", "", []), proto.execute("", 0)))
 # What `next()` gives for a parameter sequence with nothing in it.
 _NO_ROW = object()
+
+# A batch call that brought its own transaction runs again from its first row when that transaction
+# lost a write conflict (40001) or a deadlock (40P01): the server used to retry each statement of
+# such a batch on its own, which it does not do inside a transaction block. The budget and the
+# pause before each attempt are the server's own for one statement: up to 50 more attempts, each
+# after a random wait below 0.2 ms doubled per attempt and capped at 5 ms.
+_BATCH_RETRIES = 50
+_RETRYABLE = ("40001", "40P01")
+
+
+def _retry_pause(attempt: int) -> float:
+    """Seconds to wait before retry number ``attempt`` (1 for the first) of a batch call."""
+    return random.uniform(0.0, min(0.0002 * (1 << min(attempt, 5)), 0.005))
+
+
+def _replayable(seq_of_parameters: Any) -> bool:
+    """Whether a batch's parameter sets can be read again from the start for a retry. A one-shot
+    iterator (a generator, say) cannot, and is not copied to make it so: it may be larger than
+    memory, which is what passing an iterator is often for."""
+    return not isinstance(seq_of_parameters, _OneShot)
 
 
 def _bind(params: Any) -> Tuple[List[Optional[bytes]], bytes]:
@@ -1979,8 +2001,37 @@ class Connection:
         out before their replies are read. Returns the affected-row total and whether any
         statement reported a count. Stops at the first error and raises it. In autocommit mode
         outside a transaction the call runs in a transaction of its own, so an error leaves none
-        of its rows applied; inside a transaction it is part of that transaction."""
+        of its rows applied, and a write conflict or deadlock runs it again (see
+        :meth:`_retrying`); inside a transaction it is part of that transaction."""
         self._begin_if_needed()
+        return self._retrying(
+            seq_of_parameters, lambda: self._execute_batch_once(sql, seq_of_parameters)
+        )
+
+    def _retrying(self, seq_of_parameters: Any, attempt: Callable[[], Tuple[int, bool]]) -> Tuple[int, bool]:
+        """Run one batch call, again from its first row while :meth:`_retries_batch` allows."""
+        replay = self._owns_batch() and _replayable(seq_of_parameters)
+        retries = 0
+        while True:
+            try:
+                return attempt()
+            except DatabaseError as exc:
+                if not (replay and retries < _BATCH_RETRIES and self._retries_batch(exc)):
+                    raise
+            retries += 1
+            time.sleep(_retry_pause(retries))
+
+    def _retries_batch(self, exc: DatabaseError) -> bool:
+        """Whether a batch call that brought its own transaction may run again after ``exc``: a
+        write conflict or deadlock, with that transaction known to be rolled back (the connection
+        is usable and outside any transaction)."""
+        return (
+            exc.sqlstate in _RETRYABLE
+            and self._status == "I"
+            and not (self._broken or self._closed or self._pending)
+        )
+
+    def _execute_batch_once(self, sql: str, seq_of_parameters: Any) -> Tuple[int, bool]:
         compiled = _compile(sql)
         sql = compiled.sql
         own = self._owns_batch()
@@ -2325,7 +2376,12 @@ class Cursor:
 
     def _run_prepared(self, statement: "PreparedStatement", seq_of_parameters: Any) -> Tuple[int, bool]:
         """``executemany`` of a prepared statement: one execution per round trip, in a transaction
-        of its own in autocommit mode as :meth:`Connection._execute_batch` runs."""
+        of its own in autocommit mode, and retried, as :meth:`Connection._execute_batch` runs."""
+        return self._conn._retrying(
+            seq_of_parameters, lambda: self._run_prepared_once(statement, seq_of_parameters)
+        )
+
+    def _run_prepared_once(self, statement: "PreparedStatement", seq_of_parameters: Any) -> Tuple[int, bool]:
         conn = self._conn
         sets = iter(seq_of_parameters)
         first = next(sets, _NO_ROW)

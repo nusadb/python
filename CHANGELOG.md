@@ -11,6 +11,12 @@ rolls back only the rows sent in the same round trip as the failure and keeps th
   none of its rows is applied. It used to keep the rows before the failing one. This holds on every
   server version, also for a value that cannot be bound and for a parameter iterator that fails, and
   takes no extra round trip. Inside a transaction nothing changes.
+- That transaction of its own runs again from the first row when it loses a write conflict or a
+  deadlock (`40001`, `40P01`), as the server retried each statement of the batch before: up to 50
+  more attempts with a short random pause, the server's own budget for one statement. Only a call
+  that brought its own transaction, on a usable connection, with parameter sets that can be read
+  again (a list, not a generator) is retried; nothing else is. `rowcount` is the count of the
+  attempt that went through.
 - `pipeline()` in autocommit mode: from server 0.1.0-beta.25 on, the statements of one sync run as
   one transaction, so a failure rolls back the ones before it in the same sync. Older servers
   commit each of them. The driver sends the same messages to both; the documentation now says what

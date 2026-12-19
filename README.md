@@ -282,6 +282,15 @@ or a `conn.transaction()` block) the call is part of that transaction: a server 
 failed, to be rolled back, as any failed statement does. To keep each row that succeeds, run one
 `execute` per row instead.
 
+When that transaction of its own loses a write conflict or a deadlock (SQLSTATE `40001` or
+`40P01`), the call runs the whole batch again from its first row, as the server does for a single
+statement in autocommit mode: up to 50 more attempts, each after a short random pause (below
+0.2 ms at first, doubling, at most 5 ms). Any other error, a broken connection, or a call inside a
+transaction of yours is not retried; there the conflict is yours to retry, with the whole
+transaction. Parameter sets given as a one-shot iterator (a generator, say) are not retried either,
+because they cannot be read again and the driver does not copy them; pass a list to have it
+retried. `cursor.rowcount` is the count of the attempt that went through.
+
 For bulk load and export, `conn.copy_in` / `conn.copy_out` use the `COPY` sub-protocol, one round
 trip for the whole dataset, in the server's text format (tab-delimited fields, `\N` for `NULL`, one
 row per line):

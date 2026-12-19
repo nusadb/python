@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import gc
 import sys
+import threading
+import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -534,6 +536,94 @@ class PyformatParameterTests(_ServerCase):
         with self.assertRaisesRegex(nusadb.ProgrammingError, "no parameter named 'id'"):
             cur.executemany("INSERT INTO pfr VALUES (%(id)s)", [{"id": 1}, {"other": 2}])
         self.assertEqual(self.values(conn, "SELECT id FROM pfr"), [])
+
+
+class BatchRetryTests(_ServerCase):
+    """A batch call that brought its own transaction runs again after a write conflict."""
+
+    UPDATE = "UPDATE hot SET n = n + 10 WHERE id = $1"
+
+    def hot_table(self, rows: int) -> nusadb.Connection:
+        conn = self.connect()
+        self.table(conn, "hot", "id INT PRIMARY KEY, n INT")
+        conn.cursor().executemany("INSERT INTO hot VALUES ($1, 0)", [(i,) for i in range(rows)])
+        return conn
+
+    def hold(self, row: int, release_after: float) -> threading.Thread:
+        """Write ``row`` in an open transaction on a second connection, so a batch touching it
+        hits a write conflict (40001) at once, and commit after ``release_after`` seconds."""
+        holder = self.connect()
+        cur = holder.cursor()
+        cur.execute("BEGIN")
+        cur.execute("UPDATE hot SET n = n + 1 WHERE id = $1", [row])
+
+        def release() -> None:
+            time.sleep(release_after)
+            cur.execute("COMMIT")
+
+        thread = threading.Thread(target=release)
+        thread.start()
+        self.addCleanup(thread.join)
+        return thread
+
+    def test_a_conflict_runs_the_batch_again_until_it_goes_through(self) -> None:
+        for size, hot, prepared in [(3, 1, False), (600, 1, False), (3, 0, True)]:
+            with self.subTest(size=size, hot=hot, prepared=prepared):
+                conn = self.hot_table(size)
+                holder = self.hold(hot, 0.03)
+                cur = conn.cursor()
+                operation = conn.prepare(self.UPDATE) if prepared else self.UPDATE
+                cur.executemany(operation, [(i,) for i in range(size)])
+                holder.join()
+                self.assertEqual(cur.rowcount, size, "the count of the attempt that went through")
+                self.assertEqual(conn.transaction_status, "idle")
+                values = self.values(conn, "SELECT n FROM hot ORDER BY id")
+                # The batch ran after the holder committed (11, not 10): a call that does not
+                # wait can only have seen that commit by running again.
+                self.assertEqual(values[hot], 11)
+                self.assertEqual(values.count(10), size - 1)
+
+    def test_a_batch_in_a_transaction_of_the_caller_is_not_run_again(self) -> None:
+        conn = self.hot_table(3)
+        self.hold(1, 0.03)
+        with self.assertRaises(nusadb.OperationalError) as caught:
+            with conn.transaction():
+                conn.cursor().executemany(self.UPDATE, [(0,), (1,), (2,)])
+        self.assertEqual(caught.exception.sqlstate, "40001")
+        time.sleep(0.1)
+        self.assertEqual(self.values(conn, "SELECT n FROM hot ORDER BY id"), [0, 1, 0])
+
+    def test_a_one_shot_iterator_is_not_run_again(self) -> None:
+        conn = self.hot_table(3)
+        self.hold(1, 0.03)
+        with self.assertRaises(nusadb.OperationalError) as caught:
+            conn.cursor().executemany(self.UPDATE, ((i,) for i in range(3)))
+        self.assertEqual(caught.exception.sqlstate, "40001")
+        self.assertEqual(conn.transaction_status, "idle")
+        time.sleep(0.1)
+        self.assertEqual(self.values(conn, "SELECT n FROM hot ORDER BY id"), [0, 1, 0])
+
+    def test_the_retries_are_bounded(self) -> None:
+        conn = self.hot_table(3)
+        self.hold(1, 3.0)
+        started = time.monotonic()
+        with self.assertRaises(nusadb.OperationalError) as caught:
+            conn.cursor().executemany(self.UPDATE, [(0,), (1,), (2,)])
+        self.assertLess(time.monotonic() - started, 2.5, "gave up before the holder committed")
+        self.assertEqual(caught.exception.sqlstate, "40001")
+        self.assertEqual(conn.transaction_status, "idle")
+        self.assertEqual(self.values(conn, "SELECT n FROM hot ORDER BY id"), [0, 0, 0])
+
+    def test_other_errors_are_not_run_again(self) -> None:
+        conn = self.hot_table(1)
+        sends = []
+        real_send = conn._send
+        conn._send = lambda frame: (sends.append(frame), real_send(frame))[1]
+        with self.assertRaises(nusadb.IntegrityError):
+            conn.cursor().executemany("INSERT INTO hot VALUES ($1, 0)", [(5,), (0,)])
+        inserts = sum(1 for frame in sends if b"INSERT INTO hot" in frame)
+        self.assertEqual(inserts, 1, "the batch went out once")
+        self.assertEqual(self.values(conn, "SELECT id FROM hot"), [0])
 
 
 class PipelineTests(_ServerCase):

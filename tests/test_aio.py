@@ -207,6 +207,57 @@ class InterruptionTests(_AsyncCase):
             await asyncio.wait_for(conn.execute("SELECT 1"), 2)
 
 
+class BatchRetryTests(_AsyncCase):
+    """An async batch call that brought its own transaction runs again after a write conflict."""
+
+    UPDATE = "UPDATE hot SET n = n + 10 WHERE id = $1"
+
+    async def hot_table(self, rows: int) -> nusadb.aio.AsyncConnection:
+        conn = await self.connect()
+        await conn.execute("DROP TABLE IF EXISTS hot")
+        await conn.execute("CREATE TABLE hot (id INT PRIMARY KEY, n INT)")
+        await conn.cursor().executemany("INSERT INTO hot VALUES ($1, 0)", [(i,) for i in range(rows)])
+        return conn
+
+    async def hold(self, row: int, release_after: float) -> "asyncio.Task[None]":
+        """Write ``row`` in an open transaction on a second connection and commit it after
+        ``release_after`` seconds; a batch touching the row meanwhile hits a write conflict."""
+        holder = await self.connect()
+        await holder.execute("BEGIN")
+        await holder.execute("UPDATE hot SET n = n + 1 WHERE id = $1", [row])
+
+        async def release() -> None:
+            await asyncio.sleep(release_after)
+            await holder.execute("COMMIT")
+
+        return asyncio.create_task(release())
+
+    async def test_a_conflict_runs_the_batch_again_until_it_goes_through(self) -> None:
+        for size, hot, prepared in [(3, 1, False), (600, 1, False), (3, 0, True)]:
+            with self.subTest(size=size, hot=hot, prepared=prepared):
+                conn = await self.hot_table(size)
+                holder = await self.hold(hot, 0.03)
+                cur = conn.cursor()
+                operation = await conn.prepare(self.UPDATE) if prepared else self.UPDATE
+                await cur.executemany(operation, [(i,) for i in range(size)])
+                await holder
+                self.assertEqual(cur.rowcount, size)
+                values = await self.values(conn, "SELECT n FROM hot ORDER BY id")
+                # 11, not 10: the batch saw the holder's commit, so it ran again after it.
+                self.assertEqual(values[hot], 11)
+                self.assertEqual(values.count(10), size - 1)
+
+    async def test_a_batch_in_a_transaction_of_the_caller_is_not_run_again(self) -> None:
+        conn = await self.hot_table(3)
+        holder = await self.hold(1, 0.03)
+        with self.assertRaises(nusadb.OperationalError) as caught:
+            async with conn.transaction():
+                await conn.cursor().executemany(self.UPDATE, [(0,), (1,), (2,)])
+        self.assertEqual(caught.exception.sqlstate, "40001")
+        await holder
+        self.assertEqual(await self.values(conn, "SELECT n FROM hot ORDER BY id"), [0, 1, 0])
+
+
 class PoolOutsideTheLoopTests(unittest.TestCase):
     """A pool built before (or between) event loops works in the loop that uses it."""
 

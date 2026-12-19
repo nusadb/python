@@ -71,6 +71,10 @@ from .connection import (
     _BEGIN_FRAMES,
     _COMMIT_FRAMES,
     _NO_ROW,
+    _BATCH_RETRIES,
+    _RETRYABLE,
+    _replayable,
+    _retry_pause,
     _check_threshold,
     _decode_notification,
     _encode_param,
@@ -962,8 +966,39 @@ class AsyncConnection:
     async def _execute_batch(self, sql: str, seq_of_parameters: Any) -> Tuple[int, bool]:
         """Pipelined executions (see :meth:`nusadb.Cursor.executemany`); each chunk is bound whole
         before any of it is sent. In autocommit mode outside a transaction the call runs in a
-        transaction of its own, opened and committed in the pipeline of its first and last rows."""
+        transaction of its own, opened and committed in the pipeline of its first and last rows,
+        and runs again after a write conflict or deadlock (see :meth:`_retrying`)."""
         await self._begin_if_needed()
+        return await self._retrying(
+            seq_of_parameters, lambda: self._execute_batch_once(sql, seq_of_parameters)
+        )
+
+    async def _retrying(
+        self, seq_of_parameters: Any, attempt: Callable[[], Awaitable[Tuple[int, bool]]]
+    ) -> Tuple[int, bool]:
+        """Run one batch call, again from its first row while :meth:`_retries_batch` allows, as
+        the sync connection does."""
+        replay = self._owns_batch() and _replayable(seq_of_parameters)
+        retries = 0
+        while True:
+            try:
+                return await attempt()
+            except DatabaseError as exc:
+                if not (replay and retries < _BATCH_RETRIES and self._retries_batch(exc)):
+                    raise
+            retries += 1
+            await asyncio.sleep(_retry_pause(retries))
+
+    def _retries_batch(self, exc: DatabaseError) -> bool:
+        """Whether a batch call that brought its own transaction may run again after ``exc``: a
+        write conflict or deadlock, with that transaction known to be rolled back."""
+        return (
+            exc.sqlstate in _RETRYABLE
+            and self._status == "I"
+            and not (self._broken or self._closed or self._pending)
+        )
+
+    async def _execute_batch_once(self, sql: str, seq_of_parameters: Any) -> Tuple[int, bool]:
         compiled = _compile(sql)
         sql = compiled.sql
         own = self._owns_batch()
@@ -1312,7 +1347,14 @@ class AsyncCursor:
         self, statement: "AsyncPreparedStatement", seq_of_parameters: Any
     ) -> Tuple[int, bool]:
         """``executemany`` of a prepared statement: one execution per round trip, in a transaction
-        of its own in autocommit mode outside a transaction."""
+        of its own in autocommit mode outside a transaction, and retried as a batch is."""
+        return await self._conn._retrying(
+            seq_of_parameters, lambda: self._run_prepared_once(statement, seq_of_parameters)
+        )
+
+    async def _run_prepared_once(
+        self, statement: "AsyncPreparedStatement", seq_of_parameters: Any
+    ) -> Tuple[int, bool]:
         conn = self._conn
         sets = iter(seq_of_parameters)
         first = next(sets, _NO_ROW)
