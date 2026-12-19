@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.4
+
+Upgrade together with a server of 0.1.0-beta.25 or later. Without it, a failing `executemany` there
+rolls back only the rows sent in the same round trip as the failure and keeps the earlier ones.
+
+### Changes in behaviour
+
+- `executemany` in autocommit mode, outside a transaction, runs as one transaction: when it raises,
+  none of its rows is applied. It used to keep the rows before the failing one. This holds on every
+  server version, also for a value that cannot be bound and for a parameter iterator that fails, and
+  takes no extra round trip. Inside a transaction nothing changes.
+- `pipeline()` in autocommit mode: from server 0.1.0-beta.25 on, the statements of one sync run as
+  one transaction, so a failure rolls back the ones before it in the same sync. Older servers
+  commit each of them. The driver sends the same messages to both; the documentation now says what
+  each server does.
+
 ## 0.1.3
 
 ### Fixed: SQLAlchemy
