@@ -285,7 +285,7 @@ failed, to be rolled back, as any failed statement does. To keep each row that s
 When that transaction of its own loses a write conflict or a deadlock (SQLSTATE `40001` or
 `40P01`), the call runs the whole batch again from its first row, as the server does for a single
 statement in autocommit mode: up to 50 more attempts, each after a short random pause (below
-0.2 ms at first, doubling, at most 5 ms). Any other error, a broken connection, or a call inside a
+0.4 ms before the first retry, doubling, at most 5 ms). Any other error, a broken connection, or a call inside a
 transaction of yours is not retried; there the conflict is yours to retry, with the whole
 transaction. Parameter sets given as a one-shot iterator (a generator, say) are not retried either,
 because they cannot be read again and the driver does not copy them; pass a list to have it
