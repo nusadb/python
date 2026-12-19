@@ -76,6 +76,16 @@ class _ServerCase(unittest.TestCase):
         cur.execute("DROP TABLE IF EXISTS ap")
         cur.execute("CREATE TABLE ap (id INT, v TEXT)")
 
+    def any_error_fails_the_transaction(self) -> bool:
+        """Whether an error the server answers before running a statement fails the open
+        transaction (0.1.0-beta.25 on) or leaves it usable (older servers)."""
+        conn = self.connect(autocommit=False)
+        with self.assertRaises(nusadb.DatabaseError):
+            conn.cursor().execute("SET no_such_setting_probe = 1")
+        failed = conn.transaction_status == "failed"
+        conn.rollback()
+        return failed
+
 
 class AutoPrepareTests(_ServerCase):
     def run_inserts(self, conn: nusadb.Connection, n: int = 20) -> List[bytes]:
@@ -221,7 +231,19 @@ class AutoPrepareTests(_ServerCase):
         conn.commit()
         (statement,) = conn._statements.values()
         conn._close_statement(statement.name)
-        cur.execute(INSERT, [2, "b"])  # retried inside the open transaction
+        if self.any_error_fails_the_transaction():
+            # The Bind error fails the open transaction, so the statement is not run again.
+            frames = record(conn)
+            with self.assertRaises(nusadb.DatabaseError) as raised:
+                cur.execute(INSERT, [2, "b"])
+            self.assertEqual(raised.exception.sqlstate, "26000")
+            self.assertEqual(kinds(frames, "P"), [])
+            self.assertEqual(conn.transaction_status, "failed")
+            self.assertEqual(len(conn._statements), 0)
+            conn.rollback()
+            cur.execute(INSERT, [2, "b"])  # prepared again
+        else:
+            cur.execute(INSERT, [2, "b"])  # retried inside the open transaction
         self.assertEqual(conn.transaction_status, "in_transaction")
         conn.commit()
         cur.execute(INSERT, [3, "c"])  # prepared again

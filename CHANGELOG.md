@@ -21,6 +21,10 @@ rolls back only the rows sent in the same round trip as the failure and keeps th
   one transaction, so a failure rolls back the ones before it in the same sync. Older servers
   commit each of them. The driver sends the same messages to both; the documentation now says what
   each server does.
+- From server 0.1.0-beta.25 on, every error inside a transaction fails it, also the one for a
+  prepared statement the server no longer knows (`26000`). Inside a transaction the driver then
+  raises that error instead of running the statement again unprepared; roll back and run it again.
+  Outside a transaction nothing changes.
 
 ## 0.1.3
 
