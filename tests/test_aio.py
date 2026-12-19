@@ -41,6 +41,18 @@ class _AsyncCase(unittest.IsolatedAsyncioTestCase):
         cur = await conn.execute(sql)
         return [row[0] for row in await cur.fetchall()]
 
+    async def sync_is_one_transaction(self) -> bool:
+        """Whether the server runs the statements between two syncs of a pipeline as one
+        transaction (0.1.0-beta.25 on) rather than committing each on its own (older servers)."""
+        conn = await self.connect()
+        await conn.execute("CREATE TABLE IF NOT EXISTS sync_probe (id INT PRIMARY KEY)")
+        await conn.execute("DELETE FROM sync_probe")
+        with self.assertRaises(nusadb.IntegrityError):
+            async with conn.pipeline() as p:
+                await p.execute("INSERT INTO sync_probe VALUES (1)")
+                await p.execute("INSERT INTO sync_probe VALUES (1)")
+        return await self.values(conn, "SELECT count(*) FROM sync_probe") == [0]
+
 
 class QueryTests(_AsyncCase):
     async def test_parameters_types_and_fetching(self) -> None:
@@ -79,7 +91,9 @@ class QueryTests(_AsyncCase):
         await conn.execute("CREATE TABLE e (id INT PRIMARY KEY)")
         with self.assertRaises(nusadb.IntegrityError):
             await conn.cursor().executemany("INSERT INTO e VALUES ($1)", [(1,), (1,), (2,)])
-        self.assertEqual(await self.values(conn, "SELECT count(*) FROM e"), [1])
+        # Autocommit: the call is one transaction, so the row before the failing one is gone too.
+        self.assertEqual(await self.values(conn, "SELECT count(*) FROM e"), [0])
+        self.assertEqual(conn.transaction_status, "idle")
 
     async def test_url_options(self) -> None:
         conn = await nusadb.aio.connect(self.url("?statement_timeout=1500ms"), password=None)
@@ -134,7 +148,31 @@ class InterruptionTests(_AsyncCase):
             await conn.cursor().executemany(
                 "INSERT INTO eb VALUES ($1)", [(1,), (2,), (iter([3]),), (4,)]
             )
-        self.assertEqual(await self.values(conn, "SELECT count(*) FROM eb"), [2])
+        self.assertEqual(await self.values(conn, "SELECT count(*) FROM eb"), [0])
+        self.assertEqual(conn.transaction_status, "idle")
+
+    async def test_an_executemany_error_anywhere_applies_none_of_the_rows(self) -> None:
+        conn = await self.connect()
+        await conn.execute("CREATE TABLE ea (id INT PRIMARY KEY)")
+        await conn.execute("INSERT INTO ea VALUES (-1)")
+        insert = await conn.prepare("INSERT INTO ea VALUES ($1)")
+        cur = conn.cursor()
+        for operation in ("INSERT INTO ea VALUES ($1)", insert):
+            for size in (3, 600) if isinstance(operation, str) else (3,):
+                for at in (0, size // 2, size - 1):
+                    with self.subTest(operation=str(operation), size=size, at=at):
+                        rows = [(i,) for i in range(size)]
+                        rows[at] = (-1,)
+                        with self.assertRaises(nusadb.IntegrityError):
+                            await cur.executemany(operation, rows)
+                        self.assertEqual(await self.values(conn, "SELECT id FROM ea"), [-1])
+                        self.assertEqual(conn.transaction_status, "idle")
+        await cur.executemany("INSERT INTO ea VALUES ($1)", [(i,) for i in range(300)])
+        self.assertEqual(await self.values(conn, "SELECT count(*) FROM ea"), [301])
+        async with conn.transaction():
+            await cur.executemany(insert, [(1000,), (1001,)])
+            self.assertEqual(conn.transaction_status, "in_transaction")
+        self.assertEqual(await self.values(conn, "SELECT count(*) FROM ea"), [303])
 
     async def test_a_stream_cancelled_while_it_opens_breaks_the_connection(self) -> None:
         conn = await self.connect()
@@ -307,6 +345,7 @@ class CopyNotifyPoolTests(_AsyncCase):
         self.assertEqual(await self.values(conn, "SELECT count(*) FROM cr"), [1502])
 
     async def test_pipeline(self) -> None:
+        one_transaction = await self.sync_is_one_transaction()
         conn = await self.connect()
         await conn.execute("CREATE TABLE ap (id INT PRIMARY KEY)")
         async with conn.pipeline() as p:
@@ -330,7 +369,10 @@ class CopyNotifyPoolTests(_AsyncCase):
             async with conn.pipeline() as p:
                 await p.execute("INSERT INTO ap VALUES (9)")
                 raise KeyError("stop")
-        self.assertEqual(await self.values(conn, "SELECT id FROM ap ORDER BY id"), [1, 2, 3])
+        # The insert of 3 shared its sync with the failing statement: a server that runs a sync as
+        # one transaction rolled it back; an older one committed it.
+        expected = [1, 2] if one_transaction else [1, 2, 3]
+        self.assertEqual(await self.values(conn, "SELECT id FROM ap ORDER BY id"), expected)
 
     async def test_named_cursor(self) -> None:
         conn = await self.connect()

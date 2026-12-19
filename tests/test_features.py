@@ -46,6 +46,17 @@ class _ServerCase(unittest.TestCase):
         cur.execute(sql)
         return [row[0] for row in cur.fetchall()]
 
+    def sync_is_one_transaction(self) -> bool:
+        """Whether the server runs the statements between two syncs of a pipeline as one
+        transaction (0.1.0-beta.25 on) rather than committing each on its own (older servers)."""
+        conn = self.connect()
+        self.table(conn, "sync_probe")
+        with self.assertRaises(nusadb.IntegrityError):
+            with conn.pipeline() as p:
+                p.execute("INSERT INTO sync_probe VALUES (1)")
+                p.execute("INSERT INTO sync_probe VALUES (1)")
+        return self.values(conn, "SELECT count(*) FROM sync_probe") == [0]
+
 
 class TransactionBlockTests(_ServerCase):
     def test_a_block_commits_or_rolls_back(self) -> None:
@@ -267,11 +278,14 @@ class ExecuteManyTests(_ServerCase):
         conn = self.connect()
         self.table(conn, "em", "id INT PRIMARY KEY, code TEXT")
         syncs = []
+        queries = []
         original = conn._send
 
         def counting(frame: bytes) -> None:
             if frame[0] == ord("Y"):
                 syncs.append(frame)
+            elif frame[0] == ord("Q"):
+                queries.append(frame)
             original(frame)
 
         conn._send = counting  # type: ignore[method-assign]
@@ -279,7 +293,9 @@ class ExecuteManyTests(_ServerCase):
         cur.executemany("INSERT INTO em VALUES ($1, $2)", ((i, f"{i:03d}") for i in range(1000)))
         conn._send = original  # type: ignore[method-assign]
         self.assertEqual(cur.rowcount, 1000)
-        self.assertEqual(len(syncs), 4)
+        # The transaction of its own opens and commits inside those round trips.
+        self.assertEqual((len(syncs), len(queries)), (4, 0))
+        self.assertEqual(conn.transaction_status, "idle")
         self.assertEqual(self.values(conn, "SELECT code FROM em WHERE id = 7"), ["007"])
 
     def test_a_parameter_type_change_mid_batch(self) -> None:
@@ -300,13 +316,66 @@ class ExecuteManyTests(_ServerCase):
         rows = [(i,) for i in range(400)] + [(5,)] + [(i,) for i in range(400, 600)]
         with self.assertRaises(nusadb.IntegrityError):
             conn.cursor().executemany("INSERT INTO ee VALUES ($1)", rows)
-        # Autocommit: everything before the failing row was committed, nothing after it ran.
-        self.assertEqual(self.values(conn, "SELECT count(*) FROM ee"), [400])
+        # Autocommit: the call is one transaction, so the rows before the failing one are rolled
+        # back with it, the rows of earlier round trips included.
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM ee"), [0])
+        self.assertEqual(conn.transaction_status, "idle")
         tx = self.connect(autocommit=False)
         with self.assertRaises(nusadb.IntegrityError):
             tx.cursor().executemany("INSERT INTO ee VALUES ($1)", [(1000,), (1000,)])
+        self.assertEqual(tx.transaction_status, "failed")
         tx.rollback()
         self.assertEqual(self.values(conn, "SELECT count(*) FROM ee WHERE id = 1000"), [0])
+
+    def test_an_error_anywhere_applies_none_of_the_rows(self) -> None:
+        conn = self.connect()
+        self.table(conn, "ep")
+        cur = conn.cursor()
+        cur.execute("INSERT INTO ep VALUES (-1)")
+        # The failing row first, in the middle and last; in one round trip and in several.
+        for size in (3, 600):
+            for at in (0, size // 2, size - 1):
+                with self.subTest(size=size, at=at):
+                    rows = [(i,) for i in range(size)]
+                    rows[at] = (-1,)
+                    with self.assertRaises(nusadb.IntegrityError):
+                        cur.executemany("INSERT INTO ep VALUES ($1)", rows)
+                    self.assertEqual(self.values(conn, "SELECT id FROM ep"), [-1])
+                    self.assertEqual(conn.transaction_status, "idle")
+        cur.executemany("INSERT INTO ep VALUES ($1)", [(i,) for i in range(512)])
+        self.assertEqual(cur.rowcount, 512)
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM ep"), [513])
+
+    def test_inside_a_transaction_the_batch_is_part_of_it(self) -> None:
+        conn = self.connect()
+        self.table(conn, "ei")
+        with conn.transaction():
+            conn.cursor().execute("INSERT INTO ei VALUES (1)")
+            conn.cursor().executemany("INSERT INTO ei VALUES ($1)", [(2,), (3,)])
+            self.assertEqual(conn.transaction_status, "in_transaction")
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM ei"), [3])
+        with self.assertRaises(nusadb.IntegrityError):
+            with conn.transaction():
+                conn.cursor().execute("INSERT INTO ei VALUES (4)")
+                conn.cursor().executemany("INSERT INTO ei VALUES ($1)", [(5,), (1,)])
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM ei"), [3])
+
+    def test_a_prepared_statement_batch_is_one_transaction_too(self) -> None:
+        conn = self.connect()
+        self.table(conn, "es")
+        insert = conn.prepare("INSERT INTO es VALUES ($1)")
+        cur = conn.cursor()
+        cur.execute(insert, [-1])
+        for at in (0, 2, 4):
+            with self.subTest(at=at):
+                rows = [(i,) for i in range(1, 6)]
+                rows[at] = (-1,)
+                with self.assertRaises(nusadb.IntegrityError):
+                    cur.executemany(insert, rows)
+                self.assertEqual(self.values(conn, "SELECT id FROM es"), [-1])
+                self.assertEqual(conn.transaction_status, "idle")
+        cur.executemany(insert, [(1,), (2,)])
+        self.assertEqual((cur.rowcount, self.values(conn, "SELECT count(*) FROM es")), (2, [3]))
 
     def test_a_value_that_cannot_be_bound_leaves_the_connection_usable(self) -> None:
         conn = self.connect()
@@ -314,8 +383,9 @@ class ExecuteManyTests(_ServerCase):
         rows = [(i,) for i in range(300)] + [({1, 2},)] + [(1000,)]
         with self.assertRaises(nusadb.ProgrammingError):
             conn.cursor().executemany("INSERT INTO eb VALUES ($1)", rows)
-        # The rows before the bad one ran (autocommit); nothing after it did.
-        self.assertEqual(self.values(conn, "SELECT count(*) FROM eb"), [300])
+        # Autocommit: none of the rows is applied, those before the bad one included.
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM eb"), [0])
+        self.assertEqual(conn.transaction_status, "idle")
 
         def failing():
             yield (5000,)
@@ -323,6 +393,11 @@ class ExecuteManyTests(_ServerCase):
 
         with self.assertRaises(RuntimeError):
             conn.cursor().executemany("INSERT INTO eb VALUES ($1)", failing())
+        self.assertEqual(self.values(conn, "SELECT count(*) FROM eb WHERE id = 5000"), [0])
+        # Inside a transaction the rows before the bad value ran in it and stay until it ends.
+        with conn.transaction():
+            with self.assertRaises(RuntimeError):
+                conn.cursor().executemany("INSERT INTO eb VALUES ($1)", failing())
         self.assertEqual(self.values(conn, "SELECT count(*) FROM eb WHERE id = 5000"), [1])
 
     def test_an_empty_batch(self) -> None:
@@ -452,13 +527,13 @@ class PyformatParameterTests(_ServerCase):
         with conn.stream("SELECT id, name FROM pf WHERE id >= %(low)s ORDER BY id", {"low": 2}) as rows:
             self.assertEqual(list(rows), [(2, "b"), (3, "y")])
 
-    def test_a_bad_row_in_executemany_stops_after_the_rows_before_it(self) -> None:
+    def test_a_bad_row_in_executemany_applies_none_of_it(self) -> None:
         conn = self.connect()
         self.table(conn, "pfr")
         cur = conn.cursor()
         with self.assertRaisesRegex(nusadb.ProgrammingError, "no parameter named 'id'"):
             cur.executemany("INSERT INTO pfr VALUES (%(id)s)", [{"id": 1}, {"other": 2}])
-        self.assertEqual(self.values(conn, "SELECT id FROM pfr"), [1])
+        self.assertEqual(self.values(conn, "SELECT id FROM pfr"), [])
 
 
 class PipelineTests(_ServerCase):
@@ -495,6 +570,7 @@ class PipelineTests(_ServerCase):
         self.assertEqual(cursors[-1].fetchone(), (nusadb.PIPELINE_SYNC_STATEMENTS,))
 
     def test_a_failure_skips_the_rest_and_raises(self) -> None:
+        one_transaction = self.sync_is_one_transaction()
         conn = self.connect()
         self.table(conn, "pf")
         with self.assertRaises(nusadb.ProgrammingError):
@@ -504,9 +580,41 @@ class PipelineTests(_ServerCase):
                 skipped = p.execute("INSERT INTO pf VALUES (2)")
         self.assertEqual(first.rowcount, 1)
         self.assertEqual(skipped.rowcount, -1)
+        self.assertEqual(conn.transaction_status, "idle")
         cur = conn.cursor()
         cur.execute("SELECT id FROM pf")
-        self.assertEqual(cur.fetchall(), [(1,)])
+        # Autocommit: a server that runs a sync as one transaction rolls the first insert back
+        # with it; an older one has committed it.
+        self.assertEqual(cur.fetchall(), [] if one_transaction else [(1,)])
+
+    def test_a_sync_after_each_statement_keeps_the_ones_before_a_failure(self) -> None:
+        conn = self.connect()
+        self.table(conn, "ps")
+        with self.assertRaises(nusadb.IntegrityError):
+            with conn.pipeline() as p:
+                p.execute("INSERT INTO ps VALUES (1)")
+                p.sync()
+                p.execute("INSERT INTO ps VALUES (2)")
+                p.sync()
+                p.execute("INSERT INTO ps VALUES (1)")
+        self.assertEqual(self.values(conn, "SELECT id FROM ps ORDER BY id"), [1, 2])
+
+    def test_a_failure_at_any_position_of_a_sync(self) -> None:
+        one_transaction = self.sync_is_one_transaction()
+        conn = self.connect()
+        self.table(conn, "pa")
+        conn.cursor().execute("INSERT INTO pa VALUES (0)")
+        for at in (0, 2, 4):
+            with self.subTest(at=at):
+                ids = [10 * at + i for i in range(1, 6)]
+                ids[at] = 0
+                with self.assertRaises(nusadb.IntegrityError):
+                    with conn.pipeline() as p:
+                        for i in ids:
+                            p.execute("INSERT INTO pa VALUES ($1)", [i])
+                before = [] if one_transaction else ids[:at]
+                self.assertEqual(self.values(conn, f"SELECT id FROM pa WHERE id > {10 * at} ORDER BY id"), before)
+                self.assertEqual(conn.transaction_status, "idle")
 
     def test_an_exception_in_the_block_sends_nothing(self) -> None:
         conn = self.connect()

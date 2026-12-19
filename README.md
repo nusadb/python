@@ -272,8 +272,15 @@ later call raises `OperationalError`. Open a new connection.
 
 `cursor.executemany(sql, seq_of_parameters)` runs a statement once per parameter set and sets
 `cursor.rowcount` to the total affected. The executions are pipelined, 256 to a round trip, so a
-large batch costs a handful of round trips. The first error stops the batch and is raised; in
-autocommit mode the statements before it have been committed.
+large batch costs a handful of round trips. The first error stops the batch and is raised.
+
+In autocommit mode, outside a transaction, the call is one transaction: it applies every row or,
+when it raises, none of them, the rows before the failing one included. That holds for a server
+error (a duplicate key, say), for a value the driver cannot bind and for an iterator that fails,
+on every server version, and it costs no extra round trip. Inside a transaction (`autocommit=False`,
+or a `conn.transaction()` block) the call is part of that transaction: a server error leaves it
+failed, to be rolled back, as any failed statement does. To keep each row that succeeds, run one
+`execute` per row instead.
 
 For bulk load and export, `conn.copy_in` / `conn.copy_out` use the `COPY` sub-protocol, one round
 trip for the whole dataset, in the server's text format (tab-delimited fields, `\N` for `NULL`, one
@@ -351,6 +358,14 @@ When a statement fails, the server skips the rest of that group and the error is
 skipped statements' cursors stay empty. An exception inside the block sends nothing that was still
 queued. A queue is also sent on its own once it holds `nusadb.PIPELINE_SYNC_STATEMENTS` (256)
 statements. `nusadb.aio` has the same API with `async with` and `await p.execute(...)`.
+
+What a failure leaves of the statements before it, in autocommit mode outside a transaction,
+depends on the server. From NusaDB 0.1.0-beta.25 on, the statements of one group (up to a
+`p.sync()`, the end of the block, or a queue sent on its own) run as one transaction: the failure
+rolls all of them back, although their cursors still hold what each reported. Older servers commit
+each statement on its own, so the ones before the failure stay. To get the same result from every
+server, call `p.sync()` after each statement whose effect must stay on its own, or run the block
+inside `conn.transaction()` for all or nothing.
 
 ## Prepared statements
 

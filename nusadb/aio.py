@@ -22,6 +22,7 @@ unread), so the next call raises :class:`~nusadb.OperationalError`; open a new c
 from __future__ import annotations
 
 import asyncio
+import itertools
 import math
 import socket
 import ssl as ssl_module
@@ -65,8 +66,11 @@ from .connection import (
     _recovered,
     _affected,
     _arrange,
+    _batches,
     _bind,
-    _bound_chunks,
+    _BEGIN_FRAMES,
+    _COMMIT_FRAMES,
+    _NO_ROW,
     _check_threshold,
     _decode_notification,
     _encode_param,
@@ -957,26 +961,56 @@ class AsyncConnection:
 
     async def _execute_batch(self, sql: str, seq_of_parameters: Any) -> Tuple[int, bool]:
         """Pipelined executions (see :meth:`nusadb.Cursor.executemany`); each chunk is bound whole
-        before any of it is sent."""
+        before any of it is sent. In autocommit mode outside a transaction the call runs in a
+        transaction of its own, opened and committed in the pipeline of its first and last rows."""
         await self._begin_if_needed()
         compiled = _compile(sql)
         sql = compiled.sql
+        own = self._owns_batch()
+        begun = False
         total, counted = 0, False
         rows = (_arrange(compiled, parameters) for parameters in seq_of_parameters)
-        for chunk, failure in _bound_chunks(rows, self._adapters):
-            if chunk:
-                tags: Optional[bytes] = None
-                for encoded, row_tags in chunk:
-                    if row_tags != tags:
-                        self._send(proto.parse("", sql, row_tags))
-                        tags = row_tags
-                    self._send(proto.bind("", "", encoded))
-                    self._send(proto.execute("", 0))
-                got, any_count = await self._finish_batch()
-                total, counted = total + got, counted or any_count
-            if failure is not None:
-                raise failure
+        try:
+            for chunk, failure, last in _batches(rows, self._adapters):
+                if failure is not None and own:
+                    # The call fails whatever the server says: send nothing more of it.
+                    raise failure
+                if chunk:
+                    if own and not begun:
+                        self._send(_BEGIN_FRAMES)
+                    begun = begun or own
+                    tags: Optional[bytes] = None
+                    for encoded, row_tags in chunk:
+                        if row_tags != tags:
+                            self._send(proto.parse("", sql, row_tags))
+                            tags = row_tags
+                        self._send(proto.bind("", "", encoded))
+                        self._send(proto.execute("", 0))
+                    if own and last:
+                        self._send(_COMMIT_FRAMES)
+                    got, any_count = await self._finish_batch()
+                    total, counted = total + got, counted or any_count
+                if failure is not None:
+                    raise failure
+        except BaseException:
+            if begun:
+                await self._end_own_transaction()
+            raise
         return total, counted
+
+    def _owns_batch(self) -> bool:
+        """Whether a batch call has to bring its own transaction: autocommit mode, none open."""
+        return self._autocommit and self._status == "I"
+
+    async def _end_own_transaction(self) -> None:
+        """Roll back the transaction a failed batch call opened, when it is still open and the
+        connection can still say so."""
+        if self._status == "I" or self._broken or self._closed or self._pending:
+            return
+        try:
+            await self._control("ROLLBACK")
+        except DatabaseError:
+            pass  # the error that ended the call is the one to report
 
     async def _finish_batch(self) -> Tuple[int, bool]:
         self._send(proto.sync())
@@ -1026,9 +1060,9 @@ class AsyncConnection:
 
 
 class AsyncPipeline:
-    """Statements queued on the client and sent together (see :class:`nusadb.Pipeline`). Until a
-    sync nothing is sent, so other tasks can keep using the connection; the queued statements run
-    after whatever those tasks sent first."""
+    """Statements queued on the client and sent together (see :class:`nusadb.Pipeline`, which also
+    says what a failure leaves applied). Until a sync nothing is sent, so other tasks can keep using
+    the connection; the queued statements run after whatever those tasks sent first."""
 
     def __init__(self, connection: AsyncConnection) -> None:
         self._conn = connection
@@ -1261,26 +1295,48 @@ class AsyncCursor:
         operation: Union[str, "AsyncPreparedStatement", Any],
         seq_of_parameters: Any,
     ) -> None:
-        """Run ``operation`` once per parameter set, pipelined (see
-        :meth:`nusadb.Cursor.executemany`)."""
+        """Run ``operation`` once per parameter set, pipelined, and in autocommit mode outside a
+        transaction as one transaction (see :meth:`nusadb.Cursor.executemany`)."""
         self._check()
         if not isinstance(operation, AsyncPreparedStatement):
             operation = _sql_text(operation, self._conn)
         async with self._conn._exchange():
             if isinstance(operation, AsyncPreparedStatement):
-                name = self._statement_name(operation)
-                total, counted = 0, False
-                for parameters in seq_of_parameters:
-                    *_unused, tag = await self._conn._query_prepared(
-                        name, _arrange(operation._compiled, parameters)
-                    )
-                    affected = _affected(tag)
-                    if affected >= 0:
-                        total, counted = total + affected, True
+                total, counted = await self._run_prepared(operation, seq_of_parameters)
             else:
                 total, counted = await self._conn._execute_batch(operation, seq_of_parameters)
         self._rows._load([], [], [], None)
         self.rowcount = total if counted else -1
+
+    async def _run_prepared(
+        self, statement: "AsyncPreparedStatement", seq_of_parameters: Any
+    ) -> Tuple[int, bool]:
+        """``executemany`` of a prepared statement: one execution per round trip, in a transaction
+        of its own in autocommit mode outside a transaction."""
+        conn = self._conn
+        sets = iter(seq_of_parameters)
+        first = next(sets, _NO_ROW)
+        if first is _NO_ROW:
+            return 0, False
+        name = self._statement_name(statement)
+        await conn._begin_if_needed()
+        own = conn._owns_batch()
+        total, counted = 0, False
+        if own:
+            await conn._control("BEGIN")
+        try:
+            for parameters in itertools.chain((first,), sets):
+                *_unused, tag = await conn._query_prepared(name, _arrange(statement._compiled, parameters))
+                affected = _affected(tag)
+                if affected >= 0:
+                    total, counted = total + affected, True
+            if own:
+                await conn._control("COMMIT")
+        except BaseException:
+            if own:
+                await conn._end_own_transaction()
+            raise
+        return total, counted
 
     def _statement_name(self, statement: "AsyncPreparedStatement") -> str:
         if statement.connection is not self._conn:

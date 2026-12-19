@@ -433,6 +433,32 @@ def _bound_chunks(
             return
 
 
+def _batches(
+    seq_of_parameters: Any,
+    adapters: Optional[Dict[type, Callable[[Any], Any]]] = None,
+) -> Iterator[Tuple[List[Tuple[List[Optional[bytes]], bytes]], Optional[Exception], bool]]:
+    """The chunks of :func:`_bound_chunks` that carry rows or an error, each with whether it is the
+    last one. The next chunk is bound before one is yielded, so the last is known when it is sent."""
+    pending: Optional[Tuple[List[Tuple[List[Optional[bytes]], bytes]], Optional[Exception]]] = None
+    for chunk, failure in _bound_chunks(seq_of_parameters, adapters):
+        if not chunk and failure is None:
+            continue
+        if pending is not None:
+            yield pending[0], pending[1], False
+        pending = (chunk, failure)
+    if pending is not None:
+        yield pending[0], pending[1], True
+
+
+# An executemany outside a transaction in autocommit mode runs in a transaction of its own. It is
+# opened and committed by statements sent in the same pipeline as the first and the last rows, so
+# it costs no round trip. An error skips the rest of the pipeline, COMMIT included.
+_BEGIN_FRAMES = b"".join((proto.parse("", "BEGIN"), proto.bind("", "", []), proto.execute("", 0)))
+_COMMIT_FRAMES = b"".join((proto.parse("", "COMMIT"), proto.bind("", "", []), proto.execute("", 0)))
+# What `next()` gives for a parameter sequence with nothing in it.
+_NO_ROW = object()
+
+
 def _bind(params: Any) -> Tuple[List[Optional[bytes]], bytes]:
     """The wire text and type tag of each parameter, read once (a generator is spent by one pass)."""
     values = [_adapt(p) for p in params]
@@ -1951,22 +1977,62 @@ class Connection:
     def _execute_batch(self, sql: str, seq_of_parameters: Any) -> Tuple[int, bool]:
         """Run ``sql`` once per parameter set, pipelined: up to :data:`_BATCH_ROWS` executions go
         out before their replies are read. Returns the affected-row total and whether any
-        statement reported a count. Stops at the first error and raises it; the statements before
-        it keep their effect (each commits on its own in autocommit mode)."""
+        statement reported a count. Stops at the first error and raises it. In autocommit mode
+        outside a transaction the call runs in a transaction of its own, so an error leaves none
+        of its rows applied; inside a transaction it is part of that transaction."""
         self._begin_if_needed()
         compiled = _compile(sql)
         sql = compiled.sql
+        own = self._owns_batch()
+        begun = False
         total, counted = 0, False
         rows = (_arrange(compiled, parameters) for parameters in seq_of_parameters)
-        for chunk, failure in _bound_chunks(rows, self._adapters):
-            if chunk:
-                got, any_count = self._send_batch(sql, chunk)
-                total, counted = total + got, counted or any_count
-            if failure is not None:
-                raise failure
+        try:
+            for chunk, failure, last in _batches(rows, self._adapters):
+                if failure is not None and own:
+                    # The call fails whatever the server says: send nothing more of it.
+                    raise failure
+                if chunk:
+                    begin = own and not begun
+                    begun = begun or own
+                    got, any_count = self._send_batch(
+                        sql,
+                        chunk,
+                        _BEGIN_FRAMES if begin else b"",
+                        _COMMIT_FRAMES if own and last else b"",
+                    )
+                    total, counted = total + got, counted or any_count
+                if failure is not None:
+                    raise failure
+        except BaseException:
+            if begun:
+                self._end_own_transaction()
+            raise
         return total, counted
 
-    def _send_batch(self, sql: str, chunk: List[Tuple[List[Optional[bytes]], bytes]]) -> Tuple[int, bool]:
+    def _owns_batch(self) -> bool:
+        """Whether a batch call has to bring its own transaction: autocommit mode, none open."""
+        return self._autocommit and self._status == "I"
+
+    def _end_own_transaction(self) -> None:
+        """Roll back the transaction a failed batch call opened, when it is still open and the
+        connection can still say so."""
+        if self._status == "I" or self._broken or self._closed or self._pending:
+            return
+        try:
+            self._run_control("ROLLBACK")
+        except DatabaseError:
+            pass  # the error that ended the call is the one to report
+
+    def _send_batch(
+        self,
+        sql: str,
+        chunk: List[Tuple[List[Optional[bytes]], bytes]],
+        before: bytes = b"",
+        after: bytes = b"",
+    ) -> Tuple[int, bool]:
+        if before:
+            self._send(before)
         tags: Optional[bytes] = None
         for encoded, row_tags in chunk:
             if row_tags != tags:
@@ -1975,6 +2041,8 @@ class Connection:
                 tags = row_tags
             self._send(proto.bind("", "", encoded))
             self._send(proto.execute("", 0))
+        if after:
+            self._send(after)
         return self._finish_batch()
 
     def _finish_batch(self) -> Tuple[int, bool]:
@@ -2035,11 +2103,15 @@ class Pipeline:
     ``execute`` only queues: nothing reaches the server until :meth:`sync` or the end of the
     ``with`` block, and each queued statement's cursor holds its result after that. When a
     statement fails, the server skips the rest of that sync's statements; ``sync`` raises the
-    error and the cursors of the skipped statements stay empty (``rowcount`` -1). In autocommit
-    mode each statement that ran before the failure has committed; inside a transaction, the
-    transaction is failed as with any other error. A full queue is sent by ``execute`` itself,
-    which then raises any error from it. An exception raised inside the block drops the statements
-    not yet sent. The connection sends nothing else while statements are queued.
+    error and the cursors of the skipped statements stay empty (``rowcount`` -1). Inside a
+    transaction, the transaction is failed as with any other error. In autocommit mode outside a
+    transaction, what the statements before the failure leave depends on the server: from
+    0.1.0-beta.25 on, the statements of one sync run as one transaction, which the failure rolls
+    back, so none of them is applied (their cursors still hold what each reported); older servers
+    commit each statement on its own, so the ones before the failure stay. A full queue is sent by
+    ``execute`` itself, which then raises any error from it, and commits what it sent. An
+    exception raised inside the block drops the statements not yet sent. The connection sends
+    nothing else while statements are queued.
     """
 
     def __init__(self, connection: Connection) -> None:
@@ -2234,20 +2306,15 @@ class Cursor:
     ) -> None:
         """Run ``operation`` once per parameter set. The executions are pipelined (sent in
         batches without waiting for each reply), so a large batch costs a few round trips rather
-        than one per row. The first error stops the batch and is raised; in autocommit mode the
-        statements before it have each been committed."""
+        than one per row. The first error stops the batch and is raised. In autocommit mode,
+        outside a transaction, the call is one transaction: when it raises, none of its rows has
+        been applied. Inside a transaction it is part of that transaction, which a server error
+        leaves failed, as any failed statement does."""
         self._check()
         if not isinstance(operation, PreparedStatement):
             operation = _sql_text(operation, self._conn)
         if isinstance(operation, PreparedStatement):
-            total, counted = 0, False
-            for parameters in seq_of_parameters:
-                *_unused, tag = self._conn._query_prepared(
-                    self._statement_name(operation), _arrange(operation._compiled, parameters)
-                )
-                affected = _affected(tag)
-                if affected >= 0:
-                    total, counted = total + affected, True
+            total, counted = self._run_prepared(operation, seq_of_parameters)
         else:
             total, counted = self._conn._execute_batch(operation, seq_of_parameters)
         self._rows = []
@@ -2255,6 +2322,34 @@ class Cursor:
         self._columns = []
         # Statements that matched no rows still report 0; -1 only when no count was reported.
         self.rowcount = total if counted else -1
+
+    def _run_prepared(self, statement: "PreparedStatement", seq_of_parameters: Any) -> Tuple[int, bool]:
+        """``executemany`` of a prepared statement: one execution per round trip, in a transaction
+        of its own in autocommit mode as :meth:`Connection._execute_batch` runs."""
+        conn = self._conn
+        sets = iter(seq_of_parameters)
+        first = next(sets, _NO_ROW)
+        if first is _NO_ROW:
+            return 0, False
+        name = self._statement_name(statement)
+        conn._begin_if_needed()
+        own = conn._owns_batch()
+        total, counted = 0, False
+        if own:
+            conn._run_control("BEGIN")
+        try:
+            for parameters in itertools.chain((first,), sets):
+                *_unused, tag = conn._query_prepared(name, _arrange(statement._compiled, parameters))
+                affected = _affected(tag)
+                if affected >= 0:
+                    total, counted = total + affected, True
+            if own:
+                conn._run_control("COMMIT")
+        except BaseException:
+            if own:
+                conn._end_own_transaction()
+            raise
+        return total, counted
 
     def fetchone(self) -> Optional[Tuple[Any, ...]]:
         self._check()
